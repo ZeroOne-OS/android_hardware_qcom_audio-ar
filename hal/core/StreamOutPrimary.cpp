@@ -10,9 +10,7 @@
 
 #define LOG_TAG "AHAL_StreamOut_QTI"
 
-#include <android-base/file.h>
 #include <android-base/logging.h>
-#include <android-base/strings.h>
 #include <audio_utils/clock.h>
 #include <hardware/audio.h>
 #include <qti-audio-core/Module.h>
@@ -50,13 +48,6 @@ namespace qti::audio::core {
 
 std::mutex StreamOutPrimary::sourceMetadata_mutex_;
 
-// Xiaomi kernels report the probed smart amp here; PAL and AGM read the same node.
-static bool isSiaSmartPa() {
-    std::string type;
-    return ::android::base::ReadFileToString("/sys/kernel/smartpa/smartpa_type", &type) &&
-           ::android::base::Trim(type) == "sia91xx";
-}
-
 StreamOutPrimary::StreamOutPrimary(StreamContext&& context, const SourceMetadata& sourceMetadata,
                                    const std::optional<AudioOffloadInfo>& offloadInfo)
     : StreamOut(std::move(context), offloadInfo),
@@ -77,7 +68,6 @@ StreamOutPrimary::StreamOutPrimary(StreamContext&& context, const SourceMetadata
         mExt.emplace<PcmOffloadPlayback>(mMixPortConfig);
     } else if (mTag == Usecase::VOIP_PLAYBACK) {
         mExt.emplace<VoipPlayback>();
-        mVoipLimiter.setHoldSpeechLevel(isSiaSmartPa());
     } else if (mTag == Usecase::SPATIAL_PLAYBACK) {
         mExt.emplace<SpatialPlayback>();
     } else if (mTag == Usecase::MMAP_PLAYBACK) {
@@ -152,13 +142,6 @@ ndk::ScopedAStatus StreamOutPrimary::setConnectedDevices(
         const std::vector<::aidl::android::media::audio::common::AudioDevice>& devices) {
     mWorker->setIsConnected(!devices.empty());
     mConnectedDevices = devices;
-    mOnEarpiece.store(std::any_of(devices.cbegin(), devices.cend(),
-                                  [](const auto& d) {
-                                      return d.type.type == ::aidl::android::media::audio::common::
-                                                                    AudioDeviceType::OUT_SPEAKER_EARPIECE;
-                                  }),
-                      std::memory_order_relaxed);
-    mVoipLimiter.reset();
 
     return configureConnectedDevices_I();
 }
@@ -320,7 +303,6 @@ ndk::ScopedAStatus StreamOutPrimary::configureMMapStream(int32_t* fd, int64_t* b
 }
 
 ::android::status_t StreamOutPrimary::flush() {
-    mVoipLimiter.reset();
     if (!mPalHandle) {
         LOG(WARNING) << __func__ << mLogPrefix << ": stream is not configured ";
         return ::android::OK;
@@ -402,7 +384,6 @@ void StreamOutPrimary::resume() {
 }
 
 ::android::status_t StreamOutPrimary::standby() {
-    mVoipLimiter.reset();
     if (!mPalHandle) {
         LOG(WARNING) << __func__ << mLogPrefix << ": stream is not configured ";
         return ::android::OK;
@@ -469,13 +450,6 @@ void StreamOutPrimary::resume() {
     if (frameCount == 0) {
         *actualFrameCount = 0;
         return burstZero();
-    }
-
-    if (mTag == Usecase::VOIP_PLAYBACK && mOnEarpiece.load(std::memory_order_relaxed)) {
-        const auto channelCount = getChannelCount(mMixPortConfig.channelMask.value());
-        const auto sampleRate = mMixPortConfig.sampleRate.value().value;
-        const auto pcmType = mMixPortConfig.format.value().pcm;
-        mVoipLimiter.process(buffer, frameCount, channelCount, sampleRate, pcmType);
     }
 
     pal_buffer palBuffer{};
@@ -741,11 +715,6 @@ ndk::ScopedAStatus StreamOutPrimary::setHwVolume(const std::vector<float>& in_ch
         LOG(ERROR) << __func__ << mLogPrefix << " out of range volume "
                    << ::android::internal::ToString(in_channelVolumes);
         return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
-    }
-
-    if (mTag == Usecase::VOIP_PLAYBACK && !in_channelVolumes.empty()) {
-        mVoipLimiter.setHwVolume(
-                *std::max_element(in_channelVolumes.cbegin(), in_channelVolumes.cend()));
     }
 
     if (!mPalHandle) {

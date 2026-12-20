@@ -9,7 +9,6 @@
 #include <qti-audio-core/HalOffloadEffects.h>
 #include <qti-audio-core/PlatformStreamCallback.h>
 #include <qti-audio-core/Stream.h>
-#include <qti-audio-core/VoipLimiter.h>
 
 namespace qti::audio::core {
 
@@ -154,9 +153,6 @@ class StreamOutPrimary : public StreamOut, public StreamCommonImpl, public Platf
 
   private:
     std::string mLogPrefix = "";
-    // Set from binder threads in setConnectedDevices(), read by transfer() on the worker thread.
-    std::atomic<bool> mOnEarpiece{false};
-    VoipLimiter mVoipLimiter;
     bool isHwVolumeSupported();
     bool isHwFlushSupported();
     bool isHwPauseSupported();
