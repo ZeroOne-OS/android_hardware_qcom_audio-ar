@@ -12,12 +12,10 @@
  * that volume, capped at 1.0: 0.58 at full volume, 0.76 one step down, and no limiting at all from
  * the 0.58 step downwards.
  *
- * On units with SIA91xx amps a peak limit alone is not enough: speech limited to 0.58 at full volume
- * still crackles, while the -4.7 dB step, with the same peaks but a lower level under them, is clean.
- * There (setHoldSpeechLevel) the gain follows the held speech peak P instead of each peak. The total
- * gain, hardware volume included, is kSafeLevel^2 / P, kept between kSafeLevel and that volume. Loud
- * speech comes out as it does at the clean step, with its waveform intact. Speech with peaks under
- * 0.58 never goes above 0.34, and below that it keeps the full volume.
+ * Units with SIA91xx amps still crackle now and then with that limit. There (setHoldSpeechLevel) the
+ * gain follows the held speech peak instead of each peak, so the waveform stays intact, and brings
+ * loud speech down to kSpeechLevel, the -9.4 dB call volume step. Speech that peaks below it keeps
+ * the full volume.
  *
  * The output is delayed by a short look-ahead, so the gain is already down when a peak leaves
  * the delay line. That avoids flattening the waveform tops, which an instant-attack limiter
@@ -46,21 +44,27 @@ namespace qti::audio::core {
 class VoipLimiter {
   public:
     static constexpr float kSafeLevel = 0.58f;   // -4.7 dBFS at the DSP, the clean call volume step
+    static constexpr float kSpeechLevel = 0.3367f;  // -9.4 dBFS, for setHoldSpeechLevel()
     static constexpr float kLookaheadMs = 3.0f;
     static constexpr float kReleaseMs = 80.0f;
     static constexpr float kLevelHoldMs = 1000.0f;   // bridges the gaps between words
     static constexpr float kLevelDecayMs = 1500.0f;
     static constexpr size_t kMaxChannels = 8;
 
-    // Follow the speech level instead of single peaks. Call before the first process().
-    void setHoldSpeechLevel(bool enable) { mHoldSpeechLevel = enable; }
+    // Hold the speech at kSpeechLevel instead of limiting single peaks to kSafeLevel. Call once,
+    // before setHwVolume() and process().
+    void setHoldSpeechLevel(bool enable) {
+        mHoldSpeechLevel = enable;
+        setHwVolume(1.0f);
+    }
 
     void reset() { mResetPending.store(true, std::memory_order_release); }
 
     // Hardware volume the DSP applies after this limiter (largest channel). May be called from
     // binder threads.
     void setHwVolume(float volume) {
-        const float threshold = volume > 0.0f ? std::min(kSafeLevel / volume, 1.0f) : 1.0f;
+        const float level = mHoldSpeechLevel ? kSpeechLevel : kSafeLevel;
+        const float threshold = volume > 0.0f ? std::min(level / volume, 1.0f) : 1.0f;
         mThresholdTarget.store(threshold, std::memory_order_relaxed);
     }
 
@@ -144,8 +148,7 @@ class VoipLimiter {
         return true;
     }
 
-    // Gain for the held speech level. mThreshold is kSafeLevel / volume here, so it is also the gain
-    // that brings the current volume down to the clean step.
+    // Gain that brings the held speech level down to the threshold.
     float speechLevelGain(float windowPeak) {
         if (windowPeak >= mLevel) {
             mLevel = windowPeak;
@@ -155,8 +158,7 @@ class VoipLimiter {
         } else {
             mLevel = std::max(windowPeak, mLevel * mLevelDecay);
         }
-        if (mThreshold >= 1.0f || mLevel <= kSafeLevel * mThreshold) return 1.0f;
-        return std::max(kSafeLevel * mThreshold / mLevel, mThreshold);
+        return mLevel > mThreshold ? mThreshold / mLevel : 1.0f;
     }
 
     void processFrame(const float* in, float* out) {
