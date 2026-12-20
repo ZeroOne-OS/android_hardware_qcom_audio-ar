@@ -10,7 +10,9 @@
 
 #define LOG_TAG "AHAL_StreamOut_QTI"
 
+#include <android-base/file.h>
 #include <android-base/logging.h>
+#include <android-base/strings.h>
 #include <audio_utils/clock.h>
 #include <hardware/audio.h>
 #include <qti-audio-core/Module.h>
@@ -48,6 +50,13 @@ namespace qti::audio::core {
 
 std::mutex StreamOutPrimary::sourceMetadata_mutex_;
 
+// Xiaomi kernels report the probed smart amp here; PAL and AGM read the same node.
+static bool isSiaSmartPa() {
+    std::string type;
+    return ::android::base::ReadFileToString("/sys/kernel/smartpa/smartpa_type", &type) &&
+           ::android::base::Trim(type) == "sia91xx";
+}
+
 StreamOutPrimary::StreamOutPrimary(StreamContext&& context, const SourceMetadata& sourceMetadata,
                                    const std::optional<AudioOffloadInfo>& offloadInfo)
     : StreamOut(std::move(context), offloadInfo),
@@ -68,6 +77,7 @@ StreamOutPrimary::StreamOutPrimary(StreamContext&& context, const SourceMetadata
         mExt.emplace<PcmOffloadPlayback>(mMixPortConfig);
     } else if (mTag == Usecase::VOIP_PLAYBACK) {
         mExt.emplace<VoipPlayback>();
+        mVoipLimiter.setHoldSpeechLevel(isSiaSmartPa());
     } else if (mTag == Usecase::SPATIAL_PLAYBACK) {
         mExt.emplace<SpatialPlayback>();
     } else if (mTag == Usecase::MMAP_PLAYBACK) {

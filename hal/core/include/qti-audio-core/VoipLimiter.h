@@ -12,6 +12,13 @@
  * that volume, capped at 1.0: 0.58 at full volume, 0.76 one step down, and no limiting at all from
  * the 0.58 step downwards.
  *
+ * On units with SIA91xx amps a peak limit alone is not enough: speech limited to 0.58 at full volume
+ * still crackles, while the -4.7 dB step, with the same peaks but a lower level under them, is clean.
+ * There (setHoldSpeechLevel) the gain follows the held speech peak P instead of each peak. The total
+ * gain, hardware volume included, is kSafeLevel^2 / P, kept between kSafeLevel and that volume. Loud
+ * speech comes out as it does at the clean step, with its waveform intact. Speech with peaks under
+ * 0.58 never goes above 0.34, and below that it keeps the full volume.
+ *
  * The output is delayed by a short look-ahead, so the gain is already down when a peak leaves
  * the delay line. That avoids flattening the waveform tops, which an instant-attack limiter
  * without look-ahead does and which sounds like the crackle this is meant to remove.
@@ -41,7 +48,12 @@ class VoipLimiter {
     static constexpr float kSafeLevel = 0.58f;   // -4.7 dBFS at the DSP, the clean call volume step
     static constexpr float kLookaheadMs = 3.0f;
     static constexpr float kReleaseMs = 80.0f;
+    static constexpr float kLevelHoldMs = 1000.0f;   // bridges the gaps between words
+    static constexpr float kLevelDecayMs = 1500.0f;
     static constexpr size_t kMaxChannels = 8;
+
+    // Follow the speech level instead of single peaks. Call before the first process().
+    void setHoldSpeechLevel(bool enable) { mHoldSpeechLevel = enable; }
 
     void reset() { mResetPending.store(true, std::memory_order_release); }
 
@@ -114,6 +126,8 @@ class VoipLimiter {
             // Attack: reach the target within the look-ahead. Release: back to unity smoothly.
             mAttackCoef = 1.0f - std::exp(-4.0f / static_cast<float>(mLookahead));
             mReleaseCoef = 1.0f - std::exp(-1000.0f / (kReleaseMs * static_cast<float>(sampleRate)));
+            mLevelHoldFrames = static_cast<size_t>(sampleRate * kLevelHoldMs / 1000.0f);
+            mLevelDecay = std::exp(-1000.0f / (kLevelDecayMs * static_cast<float>(sampleRate)));
         }
         // Always consume the flag, so a reset requested before the first configuration does not
         // clear the delay line again one buffer later.
@@ -123,9 +137,26 @@ class VoipLimiter {
             std::fill(mPeakWindow.begin(), mPeakWindow.end(), 0.0f);
             mPos = 0;
             mGain = 1.0f;
+            mLevel = 0.0f;
+            mLevelHoldLeft = 0;
         }
         mThreshold = mThresholdTarget.load(std::memory_order_relaxed);
         return true;
+    }
+
+    // Gain for the held speech level. mThreshold is kSafeLevel / volume here, so it is also the gain
+    // that brings the current volume down to the clean step.
+    float speechLevelGain(float windowPeak) {
+        if (windowPeak >= mLevel) {
+            mLevel = windowPeak;
+            mLevelHoldLeft = mLevelHoldFrames;
+        } else if (mLevelHoldLeft > 0) {
+            --mLevelHoldLeft;
+        } else {
+            mLevel = std::max(windowPeak, mLevel * mLevelDecay);
+        }
+        if (mThreshold >= 1.0f || mLevel <= kSafeLevel * mThreshold) return 1.0f;
+        return std::max(kSafeLevel * mThreshold / mLevel, mThreshold);
     }
 
     void processFrame(const float* in, float* out) {
@@ -137,7 +168,9 @@ class VoipLimiter {
         // volume change applies to everything that has not been output yet.
         float windowPeak = 0.0f;
         for (float p : mPeakWindow) windowPeak = std::max(windowPeak, p);
-        const float target = windowPeak > mThreshold ? mThreshold / windowPeak : 1.0f;
+        const float target = mHoldSpeechLevel ? speechLevelGain(windowPeak)
+                             : windowPeak > mThreshold ? mThreshold / windowPeak
+                                                       : 1.0f;
 
         mGain += (target - mGain) * (target < mGain ? mAttackCoef : mReleaseCoef);
 
@@ -163,6 +196,11 @@ class VoipLimiter {
     float mGain = 1.0f;
     float mAttackCoef = 1.0f;
     float mReleaseCoef = 0.001f;
+    bool mHoldSpeechLevel = false;
+    float mLevel = 0.0f;
+    size_t mLevelHoldFrames = 0;
+    size_t mLevelHoldLeft = 0;
+    float mLevelDecay = 1.0f;
     std::vector<float> mDelay;
     std::vector<float> mPeakWindow;
 };
