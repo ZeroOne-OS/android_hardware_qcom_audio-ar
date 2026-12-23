@@ -22,6 +22,7 @@
 #include <dlfcn.h>
 #include <extensions/AudioExtension.h>
 #include <unistd.h>
+#include <atomic>
 #define LC3_SWB_CODEC_CONFIG_INDEX 4
 #define LC3_BROADCAST_TRANSIT_MODE 1
 #define LC3_HFP_TRANSIT_MODE 3
@@ -1288,8 +1289,13 @@ uint32_t Platform::getBluetoothLatencyMs(const std::vector<AudioDevice>& bluetoo
             }
         }
     }
-    LOG(DEBUG) << __func__ << " bt latency: " << param_bt_a2dp_ptr->latency;
-    return param_bt_a2dp_ptr->latency;
+    // Asked for with every buffer: only a change is worth a line
+    static std::atomic<uint32_t> lastLatency{UINT32_MAX};
+    const uint32_t latency = param_bt_a2dp_ptr->latency;
+    if (lastLatency.exchange(latency, std::memory_order_relaxed) != latency) {
+        LOG(DEBUG) << __func__ << " bt latency: " << latency;
+    }
+    return latency;
 }
 
 bool Platform::isA2dpSuspended() {
