@@ -35,6 +35,7 @@
 #include <libxml/xinclude.h>
 #include <media/stagefright/foundation/MediaDefs.h>
 #include <cutils/properties.h>
+#include <algorithm>
 #include <map>
 #include <memory>
 #include <unordered_map>
